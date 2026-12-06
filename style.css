@@ -41,6 +41,8 @@ button:disabled { opacity: .55; cursor: default; }
 #summary { font-size: .9rem; margin-top: .25rem; color: #355751; }
 .toolbar { margin-block: .9rem; }
 #play-position { font-size: .83rem; font-variant-numeric: tabular-nums; }
+#switch-notice { flex-basis: 100%; font-size: .8rem; color: #355751; }
+#switch-notice:empty { display: none; }
 figure { margin-bottom: .8rem; background: #f1f6f2; border: 1px solid var(--line); border-radius: .8rem; padding: .65rem; }
 #plot-label { font-size: .83rem; font-weight: 750; }
 #plot-label span, figcaption { font-size: .75rem; font-weight: 400; color: #355751; }

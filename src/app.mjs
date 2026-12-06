@@ -5,6 +5,7 @@ import { Transport } from "./audio/transport.mjs";
 import { compareBeats, reviewCsv, summarize } from "./review/results.mjs";
 import { drawTrace } from "./review/plot.mjs";
 import { captureReview, catalogSelection, initialReference, readJournal, saveReview } from "./session/practice.mjs";
+import { planTakeSwitch } from "./session/takeswitch.mjs";
 import { openStudio } from "./workspace/studio.mjs";
 
 const $ = id => document.getElementById(id);
@@ -17,11 +18,13 @@ const state = {
   comparison: "",
   saved: null,
   journal: [],
-  playTime: null
+  playTime: null,
+  playback: null
 };
 
 let view;
 const takeCache = new Map();
+const gradeCache = new Map();
 const formatCents = value => value === null ? "—" : (value > 0 ? "+" : "") + value.toFixed(1) + " ¢";
 const formatHz = value => value.toFixed(2) + " Hz";
 const announce = message => { $("notice").textContent = message; };
@@ -34,6 +37,14 @@ function fillSelect(select, entries, selected) {
 function signalFor(phrase, take) {
   if (!takeCache.has(take.id)) takeCache.set(take.id, takeSignal(phrase, take));
   return takeCache.get(take.id);
+}
+
+function gradedFor(phrase, take, referenceHz) {
+  const key = take.id + "@" + referenceHz;
+  if (!gradeCache.has(key)) {
+    gradeCache.set(key, gradeTake(signalFor(phrase, take), makeScore(phrase, referenceHz)));
+  }
+  return gradeCache.get(key);
 }
 
 function activeSelection() {
@@ -94,13 +105,12 @@ function renderReview() {
   const { phrase, take } = activeSelection();
   const reference = state.saved?.reference ?? state.reference;
   const focusBeat = state.focusBeat;
-  const score = makeScore(phrase, reference.hz);
   const signal = signalFor(phrase, take);
-  const { track, beats: computed } = gradeTake(signal, score);
+  const { track, beats: computed } = gradedFor(phrase, take, reference.hz);
   const beats = state.saved?.beats ?? computed;
   const comparisonTake = phrase.takes.find(item => item.id === state.comparison);
   const comparison = !state.saved && comparisonTake
-    ? compareBeats(beats, gradeTake(signalFor(phrase, comparisonTake), score).beats)
+    ? compareBeats(beats, gradedFor(phrase, comparisonTake, reference.hz).beats)
     : null;
   view = { phrase, take, signal, beats, track, focusBeat, reference, comparison };
   const summary = summarize(beats);
@@ -138,6 +148,7 @@ function renderJournal() {
     button.disabled = !selection || !record.beats[record.focusBeat];
     button.addEventListener("click", () => {
       player.stop();
+      state.playback = null;
       state.saved = record;
       state.focusBeat = record.focusBeat;
       state.comparison = "";
@@ -151,6 +162,8 @@ function renderJournal() {
 
 function startWorking() {
   player.stop();
+  state.playback = null;
+  switchNotice("");
   state.saved = null;
   state.focusBeat = 0;
   state.comparison = "";
@@ -158,8 +171,48 @@ function startWorking() {
 }
 
 function play(signal, start, end, isReference = false) {
-  player.play(signal, start, end, time => markPosition(time, isReference))
+  return player.play(signal, start, end, time => markPosition(time, isReference))
     .catch(() => announce("音频输出不可用，可以重试或查看逐拍数值。"));
+}
+
+function switchNotice(message) {
+  $("switch-notice").textContent = message;
+}
+
+function beginTakePlayback(take, mode, start, end) {
+  switchNotice("");
+  state.playback = { kind: "take", takeId: take.id, mode };
+  play(signalFor(view.phrase, take), start, end);
+  // The transport reports from its own clock; show the resumed point right away
+  // because a rapid switch can replace the source before the next animation frame.
+  markPosition(start, false);
+}
+
+function switchTake(next) {
+  const source = view.take;
+  const { beats } = gradedFor(view.phrase, next, view.reference.hz);
+  const plan = planTakeSwitch({
+    sourceBeats: view.beats,
+    targetBeats: beats,
+    seconds: state.playTime,
+    targetName: next.name,
+    sourceName: source.name,
+  });
+  if (!plan.move) {
+    switchNotice(plan.reason);
+    return false;
+  }
+  const target = beats.find(beat => beat.index === plan.beatIndex);
+  const resumed = "已切换到" + next.name + "，从第 " + target.bar + "." + target.number + " 拍的 " +
+    Math.round(plan.fraction * 100) + "% 处继续。";
+  state.take = next;
+  $("take").value = next.id;
+  if (state.comparison === next.id) state.comparison = "";
+  renderReview();
+  const end = state.playback.mode === "beat" ? target.end : undefined;
+  beginTakePlayback(next, state.playback.mode, plan.seconds, end);
+  switchNotice(resumed);
+  return true;
 }
 
 function getBackground() {
@@ -177,7 +230,15 @@ $("phrase").addEventListener("change", event => {
   startWorking();
 });
 $("take").addEventListener("change", event => {
-  state.take = state.phrase.takes.find(take => take.id === event.target.value);
+  const next = state.phrase.takes.find(take => take.id === event.target.value);
+  const live = state.playback?.kind === "take" && !state.saved &&
+    state.playTime !== null && state.playback.takeId === view.take.id;
+  if (live && switchTake(next)) return;
+  if (live) {
+    event.target.value = view.take.id;
+    return;
+  }
+  state.take = next;
   startWorking();
 });
 $("compare").addEventListener("change", event => {
@@ -203,14 +264,26 @@ $("reset").addEventListener("click", () => {
   announce("已恢复标准参考。");
   renderReview();
 });
-$("hear-reference").addEventListener("click", () => play(backgroundSignal(getBackground()), 0, undefined, true));
-$("play-all").addEventListener("click", () => play(view.signal, 0));
+$("hear-reference").addEventListener("click", () => {
+  switchNotice("");
+  state.playback = { kind: "reference" };
+  play(backgroundSignal(getBackground()), 0, undefined, true);
+});
+$("play-all").addEventListener("click", () => beginTakePlayback(view.take, "all", 0));
 $("play-beat").addEventListener("click", () => {
   const beat = view.beats[view.focusBeat];
-  play(view.signal, beat.start, beat.end);
+  beginTakePlayback(view.take, "beat", beat.start, beat.end);
 });
-$("play-guide").addEventListener("click", () => play(scoreSignal(view.beats, true), 0));
-$("stop").addEventListener("click", () => player.stop());
+$("play-guide").addEventListener("click", () => {
+  switchNotice("");
+  state.playback = { kind: "guide" };
+  play(scoreSignal(view.beats, true), 0);
+});
+$("stop").addEventListener("click", () => {
+  player.stop();
+  state.playback = null;
+  switchNotice("");
+});
 $("beat-cards").addEventListener("click", event => {
   const button = event.target.closest("[data-beat]");
   if (!button) return;

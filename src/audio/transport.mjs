@@ -12,6 +12,9 @@ export class Transport {
   #animation = 0;
   #request = 0;
 
+  // The newest call wins: superseded calls stop the previous source before they
+  // can resume the (possibly pending) AudioContext, so only the last selection
+  // is ever audible even when takes are toggled faster than a frame.
   stop() {
     this.#request++;
     if (!this.#active) return;
